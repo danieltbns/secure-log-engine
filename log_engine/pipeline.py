@@ -1,4 +1,4 @@
-"""Module 2 : Pipeline fonctionnel (filter, map, lambda) et routage match-case."""
+"""Module 2 : Pipeline fonctionnel (filter, map, lambda) et match-case."""
 
 from __future__ import annotations
 
@@ -24,9 +24,13 @@ def normalize_entry(entry: Any) -> Any:
         conn = normalized.get("connection")
         if isinstance(conn, tuple) and len(conn) == 3:
             c_ip, c_port, c_proto = conn
+            try:
+                port_num = int(c_port)
+            except (ValueError, TypeError):
+                port_num = 0
             normalized["connection"] = (
                 str(c_ip).strip(),
-                int(c_port),
+                port_num,
                 str(c_proto).strip().upper(),
             )
 
@@ -37,9 +41,13 @@ def normalize_entry(entry: Any) -> Any:
 
 
 def route_entry(entry: Any) -> dict[str, Any]:
-    """Route un enregistrement selon sa structure via Structural Pattern Matching."""
+    """Route un enregistrement via Structural Pattern Matching."""
     match entry:
-        case {"level": "ERROR" | "CRITICAL", "ip": str(ip), "user": str(user)} as log_dict:
+        case {
+            "level": "ERROR" | "CRITICAL",
+            "ip": str(ip),
+            "user": str(user),
+        } as log_dict:
             return {
                 "kind": "alert_log",
                 "is_error": True,
@@ -48,7 +56,11 @@ def route_entry(entry: Any) -> dict[str, Any]:
                 "level": log_dict["level"],
                 "raw": log_dict,
             }
-        case {"level": str(level), "ip": str(ip), "user": str(user)} as log_dict:
+        case {
+            "level": str(level),
+            "ip": str(ip),
+            "user": str(user),
+        } as log_dict:
             return {
                 "kind": "standard_log",
                 "is_error": False,
@@ -67,9 +79,12 @@ def route_entry(entry: Any) -> dict[str, Any]:
                 "raw": (ip, port, proto.upper()),
             }
         case str(raw_text):
+            upper_text = raw_text.upper()
             return {
                 "kind": "raw_text",
-                "is_error": "CORRUPTED" in raw_text.upper() or "FAIL" in raw_text.upper(),
+                "is_error": (
+                    "CORRUPTED" in upper_text or "FAIL" in upper_text
+                ),
                 "ip": "0.0.0.0",
                 "user": "unknown",
                 "level": "WARNING",
@@ -86,11 +101,20 @@ def route_entry(entry: Any) -> dict[str, Any]:
             }
 
 
-def build_transformation_pipeline(entries: Iterable[Any]) -> Iterator[dict[str, Any]]:
-    """Chaîne filter() + lambda, map() et route_entry() de manière paresseuse."""
-    non_empty = filter(lambda item: item is not None, entries)
+def build_transformation_pipeline(
+    entries: Iterable[Any],
+) -> Iterator[dict[str, Any]]:
+    """Chaîne filter() + lambda, map() et route_entry() paresseusement."""
+    non_empty = filter(
+        lambda item: (
+            bool(item.strip()) if isinstance(item, str) else bool(item)
+        ),
+        entries,
+    )
     valid_entries = filter(
-        lambda item: not (isinstance(item, str) and "CORRUPTED" in item.upper()),
+        lambda item: not (
+            isinstance(item, str) and "CORRUPTED" in item.upper()
+        ),
         non_empty,
     )
     normalized_stream = map(normalize_entry, valid_entries)
