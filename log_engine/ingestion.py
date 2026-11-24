@@ -1,4 +1,4 @@
-"""Module 1 : Ingestion mémoire optimisée via générateurs et parsing structuré."""
+"""Module 1 : Ingestion par générateurs et parsing structuré."""
 
 from __future__ import annotations
 
@@ -9,13 +9,15 @@ from typing import Any
 
 
 def read_log_file(file_path: Path) -> Generator[str, None, None]:
-    """Lit un fichier de logs ligne par ligne à la demande sans charger la RAM."""
+    """Lit un fichier de logs ligne par ligne sans charger la RAM."""
     with file_path.open("r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
             yield line.rstrip("\r\n")
 
 
-def stream_multiple_sources(paths: Iterable[Path]) -> Generator[str, None, None]:
+def stream_multiple_sources(
+    paths: Iterable[Path],
+) -> Generator[str, None, None]:
     """Agrège séquentiellement plusieurs sources de logs via `yield from`."""
     for path in paths:
         if path.is_file():
@@ -28,7 +30,7 @@ def parse_log_line(raw_line: str) -> dict[str, Any] | str | None:
     Retourne :
     - None si la ligne est vide (sera filtré par filter(None, ...))
     - dict structuré contenant un tuple immutable (IP, Port, Protocole)
-    - str brute si la ligne est non structurée (pour routage match-case en Module 2)
+    - str brute si non structurée (routage match-case en Module 2)
     """
     cleaned = raw_line.strip()
     if not cleaned:
@@ -78,5 +80,5 @@ def parse_log_line(raw_line: str) -> dict[str, Any] | str | None:
         except ValueError:
             return cleaned
 
-    # Cas 3 : Chaîne brute non reconnue (conservée pour traitement dans match-case)
+    # Cas 3 : Chaîne brute (conservée pour le match-case)
     return cleaned
