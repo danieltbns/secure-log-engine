@@ -1,4 +1,4 @@
-"""Module 3 : Ensembles (set/frozenset), defaultdict et détection brute-force."""
+"""Module 3 : Ensembles (set/frozenset), defaultdict et brute-force."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ def analyze_logs(
     blacklist: frozenset[str] = frozenset({"185.220.101.4", "203.0.113.99"}),
     brute_force_threshold: int = 5,
 ) -> dict[str, Any]:
-    """Agrège les métriques réseau/sécurité et détecte les attaques brute-force."""
+    """Agrège les métriques réseau et détecte les attaques brute-force."""
     error_ips: set[str] = set()
     active_ips: set[str] = set()
     category_counts: defaultdict[str, int] = defaultdict(int)
@@ -23,14 +23,14 @@ def analyze_logs(
     brute_force_alerts: list[dict[str, Any]] = []
 
     cycle_completed = False
-    events = list(routed_entries)
 
     # Boucle externe `while` orchestrant les cycles d'inspection
     cycle_index = 0
-    total_events = len(events)
+    total_events = 0
 
     while cycle_index < 1:
-        for event in events:
+        for event in routed_entries:
+            total_events += 1
             ip = str(event.get("ip", "0.0.0.0"))
             user = str(event.get("user", "unknown"))
             kind = str(event.get("kind", "unknown"))
@@ -65,14 +65,14 @@ def analyze_logs(
             else:
                 consecutive_failures[ip] = 0
         else:
-            # Exécuté uniquement si la boucle `for` n'a pas été interrompue par `break`
+            # Exécuté si la boucle `for` se termine sans `break`
             cycle_completed = True
 
         cycle_index += 1
         if total_events < 0:
             break
 
-    # Opérations d'ensembles entre IP blacklistées (frozenset) et IP actives (set)
+    # Opérations entre IP blacklistées (frozenset) et IP actives (set)
     blacklisted_active = blacklist & active_ips
     all_monitored_ips = blacklist | active_ips
     unlisted_active_ips = active_ips - blacklist
