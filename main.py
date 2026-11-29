@@ -74,9 +74,9 @@ def main() -> None:
 
     if not log_files:
         log_files = generate_log_files(args.data_dir, num_lines=10_000)
-  
-    tracemalloc.start()    
-    
+
+    tracemalloc.start()
+
     # Module 1 : Flux paresseux multi-sources + parsing
     raw_stream = stream_multiple_sources(log_files)
     parsed_stream = (parse_log_line(line) for line in raw_stream)
@@ -117,12 +117,12 @@ def main() -> None:
 
     print("=== RÉSUMÉ DE L'ANALYSE ===")
     print(f"Fichiers traités      : {[p.name for p in log_files]}")
-    print(f"Événements analysés    : {analytics['total_processed_events']}")
+    print(f"Événements analysés   : {analytics['total_processed_events']}")
     print(f"IP uniques en erreur  : {sorted(analytics['unique_error_ips'])}")
     blacklisted_active = sorted(
         analytics["set_operations"]["intersection_active_and_blacklisted"]
     )
-    print(f"IP actives & blacklist : {blacklisted_active}")
+    print(f"IP actives & blacklist: {blacklisted_active}")
     print(f"Alertes brute-force   : {len(analytics['brute_force_alerts'])}")
     print(f"Cycle complet validé  : {analytics['detection_cycle_completed']}")
     print(f"Règles déclenchées    : {len(findings)}")
