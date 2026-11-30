@@ -1,96 +1,105 @@
-"""Module 3 : Ensembles (set/frozenset), defaultdict et brute-force."""
-
-from __future__ import annotations
+"""Module 3 : statistiques sur les logs et détection des attaques brute-force."""
 
 from collections import defaultdict
 from collections.abc import Iterable
+from itertools import islice
 from typing import Any
 
 
+def is_auth_failure(event: dict[str, Any]) -> bool:
+    return bool(event["is_error"] and event["code"] == 401)
+
+
+def compare_with_blacklist(
+    active_ips: set[str], blacklist: frozenset[str]
+) -> dict[str, set[str]]:
+    """Compare les IP vues dans les logs avec la blacklist."""
+    return {
+        "union": active_ips | blacklist,
+        "intersection": active_ips & blacklist,  # IP blacklistées vues dans les logs
+        "difference": active_ips - blacklist,  # IP vues mais pas blacklistées
+        "symmetric_difference": active_ips ^ blacklist,
+    }
+
+
 def analyze_logs(
-    routed_entries: Iterable[dict[str, Any]],
-    blacklist: frozenset[str] = frozenset({"185.220.101.4", "203.0.113.99"}),
-    brute_force_threshold: int = 5,
+    events: Iterable[dict[str, Any]],
+    blacklist: frozenset[str],
+    threshold: int = 5,
+    batch_size: int = 1000,
+    max_alerts: int | None = None,
 ) -> dict[str, Any]:
-    """Agrège les métriques réseau et détecte les attaques brute-force."""
-    error_ips: set[str] = set()
+    """Calcule les statistiques et détecte les attaques brute-force.
+
+    Les logs sont lus par lots de batch_size : on n'a jamais tout le fichier
+    en mémoire. Une IP est signalée à chaque fois qu'elle rate threshold
+    connexions de suite. Si max_alerts est atteint, on arrête l'analyse.
+    """
+    if threshold < 1 or batch_size < 1:
+        raise ValueError("threshold et batch_size doivent être supérieurs à 0")
+
     active_ips: set[str] = set()
-    category_counts: defaultdict[str, int] = defaultdict(int)
+    error_ips: set[str] = set()
+    level_counts: defaultdict[str, int] = defaultdict(int)
+    kind_counts: defaultdict[str, int] = defaultdict(int)
     user_counts: defaultdict[str, int] = defaultdict(int)
+    failures: defaultdict[str, int] = defaultdict(int)  # échecs de suite par IP
+    alerts: list[dict[str, Any]] = []
 
-    # Historique des échecs consécutifs par IP pour la détection brute-force
-    consecutive_failures: defaultdict[str, int] = defaultdict(int)
-    brute_force_alerts: list[dict[str, Any]] = []
+    total = 0
+    batches_done = 0
+    stopped = False
+    stream = iter(events)
 
-    cycle_completed = False
-
-    # Boucle externe `while` orchestrant les cycles d'inspection
-    cycle_index = 0
-    total_events = 0
-
-    while cycle_index < 1:
-        for event in routed_entries:
-            total_events += 1
-            ip = str(event.get("ip", "0.0.0.0"))
-            user = str(event.get("user", "unknown"))
-            kind = str(event.get("kind", "unknown"))
-            level = str(event.get("level", "INFO"))
-            is_error = bool(event.get("is_error", False))
-
+    while batch := list(islice(stream, batch_size)):
+        for event in batch:
+            total += 1
+            ip = event["ip"]
             if ip == "0.0.0.0":
-                continue
+                continue  # ligne brute sans IP, rien à compter
 
             active_ips.add(ip)
-            category_counts[f"{kind}:{level}"] += 1
-            user_counts[user] += 1
-
-            raw_payload = event.get("raw")
-            payload_str = str(raw_payload)
-            is_auth_fail = is_error and (
-                "AUTH_FAILED" in payload_str or level == "CRITICAL"
-            )
-
-            if is_auth_fail:
+            level_counts[event["level"]] += 1
+            kind_counts[event["kind"]] += 1
+            user_counts[event["user"]] += 1
+            if event["is_error"]:
                 error_ips.add(ip)
-                consecutive_failures[ip] += 1
-                if consecutive_failures[ip] >= brute_force_threshold:
-                    alert = {
+
+            if not is_auth_failure(event):
+                # une requête normale casse la série d'échecs de cette IP
+                if event["kind"] != "connection":
+                    failures[ip] = 0
+                continue
+
+            failures[ip] += 1
+            if failures[ip] == threshold:
+                failures[ip] = 0  # on repart de zéro pour la prochaine attaque
+                alerts.append(
+                    {
                         "ip": ip,
-                        "user": user,
-                        "consecutive_failures": consecutive_failures[ip],
-                        "threshold": brute_force_threshold,
+                        "user": event["user"],
+                        "failures": threshold,
+                        "blacklisted": ip in blacklist,
                     }
-                    if alert not in brute_force_alerts:
-                        brute_force_alerts.append(alert)
-            else:
-                consecutive_failures[ip] = 0
+                )
+                if max_alerts is not None and len(alerts) >= max_alerts:
+                    stopped = True
+                    break
         else:
-            # Exécuté si la boucle `for` se termine sans `break`
-            cycle_completed = True
-
-        cycle_index += 1
-        if total_events < 0:
-            break
-
-    # Opérations entre IP blacklistées (frozenset) et IP actives (set)
-    blacklisted_active = blacklist & active_ips
-    all_monitored_ips = blacklist | active_ips
-    unlisted_active_ips = active_ips - blacklist
-    exclusive_ips = blacklist ^ active_ips
+            # pas de break : le lot a été analysé en entier
+            batches_done += 1
+            continue
+        break  # le for a fait un break, on sort aussi du while
 
     return {
-        "total_processed_events": total_events,
-        "unique_error_ips": error_ips,
+        "total_events": total,
         "active_ips": active_ips,
-        "blacklist": blacklist,
-        "set_operations": {
-            "union_active_or_blacklisted": all_monitored_ips,
-            "intersection_active_and_blacklisted": blacklisted_active,
-            "difference_active_minus_blacklisted": unlisted_active_ips,
-            "symmetric_difference_exclusive": exclusive_ips,
-        },
-        "category_counts": dict(category_counts),
+        "error_ips": error_ips,
+        "blacklist_comparison": compare_with_blacklist(active_ips, blacklist),
+        "level_counts": dict(level_counts),
+        "kind_counts": dict(kind_counts),
         "user_counts": dict(user_counts),
-        "brute_force_alerts": brute_force_alerts,
-        "detection_cycle_completed": cycle_completed,
+        "alerts": alerts,
+        "batches_done": batches_done,
+        "completed": not stopped,
     }
