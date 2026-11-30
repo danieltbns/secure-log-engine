@@ -1,10 +1,18 @@
-"""Point d'entrée principal (CLI) de l'Engine d'analyse de flux de logs."""
+"""Lance toute l'analyse de logs depuis la ligne de commande.
 
-from __future__ import annotations
+Exemples :
+    python main.py
+    python main.py --generate 100000
+    python main.py --threshold 3 --max-alerts 2
+"""
 
 import argparse
+import json
+import logging
+import sys
 import tracemalloc
 from pathlib import Path
+from typing import Any
 
 from log_engine.analytics import analyze_logs
 from log_engine.data_generator import generate_log_files
@@ -14,123 +22,136 @@ from log_engine.rules_engine import (
     apply_security_rules,
     audit_runtime_context,
     rule_blacklisted_ip,
-    rule_brute_force_threshold,
-    rule_high_error_volume,
+    rule_brute_force,
+    rule_too_many_error_ips,
 )
 
+BLACKLIST = frozenset({"185.220.101.4", "203.0.113.99"})
+EXTENSIONS = (".log", ".jsonl", ".txt")
 
-def parse_args() -> argparse.Namespace:
-    """Parse les arguments de la ligne de commande."""
-    parser = argparse.ArgumentParser(
-        description=(
-            "Engine CLI d'analyse de flux de logs sécurisé "
-            "en temps réel."
-        )
-    )
+logger = logging.getLogger("main")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Analyse de logs de sécurité")
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path("data"),
-        help="Répertoire contenant ou recevant les fichiers de logs.",
+        default=Path("data/sample"),
+        help="dossier des logs à analyser (par défaut le jeu de test fourni)",
     )
     parser.add_argument(
         "--generate",
         type=int,
         default=0,
         metavar="N",
-        help=(
-            "Génère N lignes de logs de test avant l'analyse "
-            "(ex. --generate 20000)."
-        ),
+        help="génère N lignes de logs dans data/generated puis les analyse",
     )
     parser.add_argument(
         "--threshold",
         type=int,
         default=5,
-        help="Seuil d'échecs consécutifs pour la détection brute-force.",
+        help="nombre d'échecs de suite pour détecter une attaque (défaut : 5)",
     )
     parser.add_argument(
-        "--audit-out",
-        type=Path,
-        default=Path("data/runtime_audit.json"),
-        help="Chemin du rapport d'introspection globals()/locals().",
+        "--max-alerts",
+        type=int,
+        default=None,
+        help="arrête l'analyse après ce nombre d'attaques détectées",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("output"),
+        help="dossier où sont écrits les rapports JSON",
+    )
+    return parser.parse_args(argv)
 
 
-def main() -> None:
-    """Exécute le pipeline complet de bout en bout."""
-    args = parse_args()
+def find_log_files(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Dossier introuvable : {folder}")
+    files = sorted(path for path in folder.iterdir() if path.suffix in EXTENSIONS)
+    if not files:
+        raise FileNotFoundError(f"Aucun fichier de logs dans {folder}")
+    return files
 
-    blacklist = frozenset({"185.220.101.4", "203.0.113.99"})
 
+def run(args: argparse.Namespace) -> None:
     if args.generate > 0:
-        log_files = generate_log_files(args.data_dir, num_lines=args.generate)
+        files = generate_log_files(Path("data/generated"), args.generate)
     else:
-        log_files = sorted(args.data_dir.glob("*.*"))
-        log_files = [
-            p for p in log_files if p.suffix in {".log", ".jsonl", ".txt"}
-        ]
-
-    if not log_files:
-        log_files = generate_log_files(args.data_dir, num_lines=10_000)
+        files = find_log_files(args.data_dir)
 
     tracemalloc.start()
 
-    # Module 1 : Flux paresseux multi-sources + parsing
-    raw_stream = stream_multiple_sources(log_files)
-    parsed_stream = (parse_log_line(line) for line in raw_stream)
+    # Modules 1 et 2 : ces lignes ne lisent rien encore, elles préparent le flux
+    lines = stream_multiple_sources(files)
+    parsed = map(parse_log_line, lines)
+    events = build_transformation_pipeline(parsed)
 
-    # Module 2 : Filtrage, normalisation et routage match-case
-    routed_stream = build_transformation_pipeline(parsed_stream)
-
-    # Module 3 : Agrégations d'ensembles, compteurs et détection brute-force
-    analytics = analyze_logs(
-        routed_stream,
-        blacklist=blacklist,
-        brute_force_threshold=args.threshold,
+    # Module 3 : c'est ici que les fichiers sont réellement parcourus
+    report = analyze_logs(
+        events, BLACKLIST, threshold=args.threshold, max_alerts=args.max_alerts
     )
+    peak_memory = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
 
-    # Module 4 : Moteur de règles modulaire (*args, **kwargs)
+    # Module 4 : les règles sont passées comme arguments, la config en kwargs
     findings = apply_security_rules(
-        analytics,
         rule_blacklisted_ip,
-        rule_brute_force_threshold,
-        rule_high_error_volume,
-        blacklist=blacklist,
-        min_consecutive_failures=args.threshold,
+        rule_brute_force,
+        rule_too_many_error_ips,
+        report=report,
+        blacklist=BLACKLIST,
         max_error_ips=3,
     )
 
-    _, peak_bytes = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    with open(args.output_dir / "findings.json", "w", encoding="utf-8") as file:
+        json.dump(findings, file, indent=2, ensure_ascii=False)
+    audit_runtime_context(locals(), globals(), args.output_dir / "audit.json")
 
-    # Audit mémoire / contexte via globals() et locals()
-    audit_runtime_context(
-        output_path=args.audit_out,
-        extra_context={
-            "total_events": analytics["total_processed_events"],
-            "findings_count": len(findings),
-            "peak_memory_kb": round(peak_bytes / 1024, 1),
-        },
-    )
+    print_summary(files, report, findings, peak_memory, args.output_dir)
 
-    print("=== RÉSUMÉ DE L'ANALYSE ===")
-    print(f"Fichiers traités      : {[p.name for p in log_files]}")
-    print(f"Événements analysés   : {analytics['total_processed_events']}")
-    print(f"IP uniques en erreur  : {sorted(analytics['unique_error_ips'])}")
-    blacklisted_active = sorted(
-        analytics["set_operations"]["intersection_active_and_blacklisted"]
-    )
-    print(f"IP actives & blacklist: {blacklisted_active}")
-    print(f"Alertes brute-force   : {len(analytics['brute_force_alerts'])}")
-    print(f"Cycle complet validé  : {analytics['detection_cycle_completed']}")
-    print(f"Règles déclenchées    : {len(findings)}")
-    for item in findings:
-        print(f"  - [{item['severity']}] {item['rule']} : {item['message']}")
-    print(f"Pic mémoire tracé     : {round(peak_bytes / 1024, 1)} KB")
-    print(f"Rapport d'audit       : {args.audit_out}")
+
+def print_summary(
+    files: list[Path],
+    report: dict[str, Any],
+    findings: list[dict[str, str]],
+    peak_memory: int,
+    output_dir: Path,
+) -> None:
+    blacklisted = sorted(report["blacklist_comparison"]["intersection"])
+    print("=== Résultat de l'analyse ===")
+    print(f"Fichiers analysés      : {', '.join(f.name for f in files)}")
+    print(f"Événements             : {report['total_events']}")
+    print(f"Par niveau             : {report['level_counts']}")
+    print(f"IP en erreur           : {', '.join(sorted(report['error_ips']))}")
+    print(f"IP blacklistées vues   : {', '.join(blacklisted) or 'aucune'}")
+    print(f"Attaques brute-force   : {len(report['alerts'])}")
+    print(f"Lots analysés          : {report['batches_done']}")
+    print(f"Analyse complète       : {'oui' if report['completed'] else 'non'}")
+    print(f"Pic mémoire            : {peak_memory / 1024:.0f} Ko")
+    print(f"\nAlertes ({len(findings)}) :")
+    for finding in findings:
+        print(f"  [{finding['severity']}] {finding['message']}")
+    print(f"\nRapports enregistrés dans {output_dir}/")
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s : %(message)s")
+    args = parse_args(argv)
+    try:
+        run(args)
+    except (FileNotFoundError, ValueError) as error:
+        logger.error("%s", error)
+        return 1
+    except OSError as error:
+        logger.error("Problème de lecture ou d'écriture : %s", error)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

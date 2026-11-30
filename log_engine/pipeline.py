@@ -1,121 +1,99 @@
-"""Module 2 : Pipeline fonctionnel (filter, map, lambda) et match-case."""
+"""Module 2 : filtrage, normalisation et routage des logs."""
 
-from __future__ import annotations
-
+import ipaddress
 from collections.abc import Iterable, Iterator
 from typing import Any
 
+from log_engine.ingestion import ParsedLine
 
-def normalize_entry(entry: Any) -> Any:
-    """Normalise un enregistrement parsé (chaînes, casse, métadonnées)."""
+LEVELS = {"INFO", "WARNING", "ERROR", "CRITICAL"}
+
+
+def is_valid_ip(ip: str) -> bool:
+    try:
+        ipaddress.ip_address(ip)
+        return True
+    except ValueError:
+        return False
+
+
+def is_valid_entry(entry: ParsedLine) -> bool:
+    """Vérifie qu'un log a une IP correcte, un niveau connu et un port possible."""
+    if isinstance(entry, dict):
+        return is_valid_ip(str(entry.get("ip"))) and entry.get("level") in LEVELS
+    if isinstance(entry, tuple):
+        ip, port, _ = entry
+        return is_valid_ip(ip) and 0 <= port <= 65535
+    return True
+
+
+def normalize_entry(entry: ParsedLine) -> ParsedLine:
+    """Nettoie un log : espaces en trop, majuscules/minuscules, résumé lisible."""
     if isinstance(entry, str):
-        cleaned = " ".join(entry.strip().split())
-        return f"[RAW] {cleaned}"
+        return "[RAW] " + " ".join(entry.split())
+
+    if isinstance(entry, tuple):
+        ip, port, protocol = entry
+        return (ip.strip(), port, protocol.upper())
 
     if isinstance(entry, dict):
-        normalized = dict(entry)
-        level = str(normalized.get("level", "INFO")).strip().upper()
-        ip = str(normalized.get("ip", "0.0.0.0")).strip()
-        user = str(normalized.get("user", "anonymous")).strip().lower()
-        normalized["level"] = level
-        normalized["ip"] = ip
-        normalized["user"] = user
-
-        conn = normalized.get("connection")
-        if isinstance(conn, tuple) and len(conn) == 3:
-            c_ip, c_port, c_proto = conn
-            try:
-                port_num = int(c_port)
-            except (ValueError, TypeError):
-                port_num = 0
-            normalized["connection"] = (
-                str(c_ip).strip(),
-                port_num,
-                str(c_proto).strip().upper(),
-            )
-
-        normalized["summary"] = f"{level} | {ip} | user={user}"
-        return normalized
+        clean = dict(entry)
+        clean["level"] = str(clean["level"]).strip().upper()
+        clean["ip"] = str(clean["ip"]).strip()
+        clean["user"] = str(clean["user"]).strip().lower()
+        clean["summary"] = f"{clean['level']} | {clean['ip']} | user={clean['user']}"
+        return clean
 
     return entry
 
 
-def route_entry(entry: Any) -> dict[str, Any]:
-    """Route un enregistrement via Structural Pattern Matching."""
+def make_event(kind: str, ip: str, user: str, entry: ParsedLine) -> dict[str, Any]:
+    """Crée l'événement standard utilisé par la suite de l'analyse."""
+    level = "INFO"
+    code = 0
+    if isinstance(entry, dict):
+        level = entry["level"]
+        code = entry.get("code", 0)
+
+    return {
+        "kind": kind,
+        "ip": ip,
+        "user": user,
+        "level": level,
+        "code": code,
+        "is_error": kind == "error",
+        "raw": entry,
+    }
+
+
+def route_entry(entry: ParsedLine) -> dict[str, Any]:
+    """Classe chaque log selon sa forme avec le pattern matching."""
     match entry:
-        case {
-            "level": "ERROR" | "CRITICAL",
-            "ip": str(ip),
-            "user": str(user),
-        } as log_dict:
-            return {
-                "kind": "alert_log",
-                "is_error": True,
-                "ip": ip,
-                "user": user,
-                "level": log_dict["level"],
-                "raw": log_dict,
-            }
-        case {
-            "level": str(level),
-            "ip": str(ip),
-            "user": str(user),
-        } as log_dict:
-            return {
-                "kind": "standard_log",
-                "is_error": False,
-                "ip": ip,
-                "user": user,
-                "level": level,
-                "raw": log_dict,
-            }
-        case (str(ip), int(port), str(proto)):
-            return {
-                "kind": "connection_tuple",
-                "is_error": proto.upper() == "SSH" and port == 22,
-                "ip": ip,
-                "user": "unknown",
-                "level": "WARNING" if proto.upper() == "SSH" else "INFO",
-                "raw": (ip, port, proto.upper()),
-            }
-        case str(raw_text):
-            upper_text = raw_text.upper()
-            return {
-                "kind": "raw_text",
-                "is_error": (
-                    "CORRUPTED" in upper_text or "FAIL" in upper_text
-                ),
-                "ip": "0.0.0.0",
-                "user": "unknown",
-                "level": "WARNING",
-                "raw": raw_text,
-            }
+        case {"level": "ERROR" | "CRITICAL", "ip": str(ip), "user": str(user)}:
+            return make_event("error", ip, user, entry)
+        case {"ip": str(ip), "user": str(user)}:
+            return make_event("standard", ip, user, entry)
+        case (str(ip), int(), str()):
+            return make_event("connection", ip, "unknown", entry)
+        case str():
+            return make_event("raw", "0.0.0.0", "unknown", entry)
         case _:
-            return {
-                "kind": "other",
-                "is_error": False,
-                "ip": "0.0.0.0",
-                "user": "unknown",
-                "level": "INFO",
-                "raw": entry,
-            }
+            return make_event("other", "0.0.0.0", "unknown", entry)
 
 
 def build_transformation_pipeline(
-    entries: Iterable[Any],
+    entries: Iterable[ParsedLine],
 ) -> Iterator[dict[str, Any]]:
-    """Chaîne filter() + lambda, map() et route_entry() paresseusement."""
-    non_empty = filter(
-        lambda item: (
-            bool(item.strip()) if isinstance(item, str) else bool(item)
-        ),
-        entries,
+    """Enchaîne les filtres et les transformations.
+
+    filter() et map() sont paresseux : rien n'est calculé tant qu'on ne
+    parcourt pas le résultat.
+    """
+    # filter(None, ...) enlève les lignes vides (None)
+    not_empty: Iterator[ParsedLine] = filter(None, entries)
+    not_corrupted: Iterator[ParsedLine] = filter(
+        lambda e: not (isinstance(e, str) and "CORRUPTED" in e), not_empty
     )
-    valid_entries = filter(
-        lambda item: not (
-            isinstance(item, str) and "CORRUPTED" in item.upper()
-        ),
-        non_empty,
-    )
-    normalized_stream = map(normalize_entry, valid_entries)
-    return map(route_entry, normalized_stream)
+    valid: Iterator[ParsedLine] = filter(is_valid_entry, not_corrupted)
+    normalized = map(normalize_entry, valid)
+    return map(route_entry, normalized)

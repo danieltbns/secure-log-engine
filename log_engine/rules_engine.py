@@ -1,162 +1,127 @@
-"""Module 4 : Moteur de règles (*args, **kwargs) et audit globals/locals."""
-
-from __future__ import annotations
+"""Module 4 : moteur de règles de sécurité et audit des variables en mémoire."""
 
 import json
+import logging
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-SecurityRule = Callable[
-    [dict[str, Any], dict[str, Any]],
-    list[dict[str, Any]],
-]
+logger = logging.getLogger(__name__)
+
+# Une règle reçoit le rapport d'analyse et la configuration,
+# et renvoie une liste d'alertes (vide si rien à signaler).
+Rule = Callable[[dict[str, Any], dict[str, Any]], list[dict[str, str]]]
 
 
 def rule_blacklisted_ip(
-    analytics_report: dict[str, Any], config: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """Signale toute IP active présente dans la blacklist."""
-    blacklist: frozenset[str] = config.get("blacklist", frozenset())
-    active_ips: set[str] = analytics_report.get("active_ips", set())
-    matched = sorted(active_ips & blacklist)
-    if not matched:
+    report: dict[str, Any], config: dict[str, Any]
+) -> list[dict[str, str]]:
+    """Alerte si une IP de la blacklist apparaît dans les logs."""
+    blacklist = config.get("blacklist", frozenset())
+    found = sorted(report["active_ips"] & blacklist)
+    if not found:
         return []
     return [
         {
-            "rule": "rule_blacklisted_ip",
+            "rule": "blacklisted_ip",
             "severity": "HIGH",
-            "ips": matched,
-            "message": (
-                f"IP(s) blacklistée(s) détectée(s) : {', '.join(matched)}"
-            ),
+            "message": f"IP blacklistée active : {', '.join(found)}",
         }
     ]
 
 
-def rule_brute_force_threshold(
-    analytics_report: dict[str, Any], config: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """Filtre les alertes brute-force dépassant un seuil."""
-    min_failures: int = int(config.get("min_consecutive_failures", 5))
-    alerts: list[dict[str, Any]] = analytics_report.get(
-        "brute_force_alerts", []
-    )
-    triggered = [
-        alert
-        for alert in alerts
-        if int(alert.get("consecutive_failures", 0)) >= min_failures
-    ]
-    if not triggered:
+def rule_brute_force(
+    report: dict[str, Any], config: dict[str, Any]
+) -> list[dict[str, str]]:
+    """Alerte s'il y a eu au moins une attaque brute-force."""
+    alerts = report["alerts"]
+    if not alerts:
         return []
+    ips = sorted({alert["ip"] for alert in alerts})
     return [
         {
-            "rule": "rule_brute_force_threshold",
+            "rule": "brute_force",
             "severity": "CRITICAL",
-            "count": len(triggered),
-            "alerts": triggered,
-            "message": (
-                f"{len(triggered)} alerte(s) brute-force >= "
-                f"{min_failures} échecs consécutifs"
-            ),
+            "message": f"{len(alerts)} attaque(s) brute-force depuis {', '.join(ips)}",
         }
     ]
 
 
-def rule_high_error_volume(
-    analytics_report: dict[str, Any], config: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """Alerte si le nombre d'IP en erreur dépasse le seuil."""
-    max_error_ips: int = int(config.get("max_error_ips", 3))
-    error_ips: set[str] = analytics_report.get("unique_error_ips", set())
-    if len(error_ips) <= max_error_ips:
+def rule_too_many_error_ips(
+    report: dict[str, Any], config: dict[str, Any]
+) -> list[dict[str, str]]:
+    """Alerte si trop d'IP différentes génèrent des erreurs."""
+    limit = config.get("max_error_ips", 3)
+    count = len(report["error_ips"])
+    if count <= limit:
         return []
     return [
         {
-            "rule": "rule_high_error_volume",
+            "rule": "too_many_error_ips",
             "severity": "MEDIUM",
-            "error_ip_count": len(error_ips),
-            "threshold": max_error_ips,
-            "message": (
-                f"Volume d'IP en erreur élevé "
-                f"({len(error_ips)} > {max_error_ips})"
-            ),
+            "message": f"{count} IP en erreur (limite : {limit})",
         }
     ]
 
 
-def apply_security_rules(
-    analytics_report: dict[str, Any],
-    *rules: SecurityRule,
-    **kwargs: Any,
-) -> list[dict[str, Any]]:
-    """Exécute dynamiquement les règles (*args) avec options (**kwargs)."""
-    findings: list[dict[str, Any]] = []
-    for rule_fn in rules:
-        if not callable(rule_fn):
-            continue
+def apply_security_rules(*args: Rule, **kwargs: Any) -> list[dict[str, str]]:
+    """Applique toutes les règles reçues au rapport d'analyse.
+
+    args contient les fonctions de règles. kwargs contient le rapport
+    (report=...) et les paramètres de configuration des règles.
+    """
+    report = kwargs.pop("report", None)
+    if report is None:
+        raise ValueError("Il faut passer le rapport avec report=...")
+
+    findings: list[dict[str, str]] = []
+    for rule in args:
+        if not callable(rule):
+            raise TypeError(f"{rule!r} n'est pas une fonction")
         try:
-            findings.extend(rule_fn(analytics_report, kwargs))
-        except Exception as exc:
-            rule_name = getattr(rule_fn, "__name__", "unknown_rule")
-            findings.append(
-                {
-                    "rule": rule_name,
-                    "severity": "ERROR",
-                    "message": f"Erreur d'exécution de la règle : {exc}",
-                }
-            )
+            findings.extend(rule(report, kwargs))
+        except Exception as error:
+            # une règle qui plante ne doit pas empêcher les autres de tourner
+            logger.error("La règle %s a échoué : %s", rule.__name__, error)
     return findings
 
 
-def _summarize_scope(mapping: dict[str, Any]) -> dict[str, str]:
-    """Formate les variables d'une portée (globals/locals) pour l'audit."""
-    summary: dict[str, str] = {}
-    for key, value in mapping.items():
-        if key.startswith("__"):
+def describe_variables(variables: dict[str, Any]) -> dict[str, str]:
+    """Donne le type de chaque variable, avec sa valeur ou sa taille."""
+    description = {}
+    for name, value in variables.items():
+        if name.startswith("__"):
             continue
-        type_name = type(value).__name__
-        if isinstance(value, (int, float, bool, str)):
-            repr_val = repr(value)
-            if len(repr_val) > 80:
-                repr_val = repr_val[:77] + "..."
-            summary[key] = f"({type_name}) {repr_val}"
-        elif isinstance(value, (set, frozenset, list, tuple, dict)):
-            summary[key] = f"({type_name}) len={len(value)}"
-        else:
-            summary[key] = f"({type_name})"
-    return summary
+        text = type(value).__name__
+        if isinstance(value, (list, tuple, set, frozenset, dict)):
+            text += f" (taille {len(value)})"
+        elif isinstance(value, (bool, int, float, str, Path)):
+            text += f" = {str(value)[:60]}"
+        description[name] = text
+    return description
 
 
 def audit_runtime_context(
+    caller_locals: dict[str, Any],
+    caller_globals: dict[str, Any],
     output_path: Path | None = None,
-    extra_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Inspecte globals() et locals() et exporte un rapport d'audit."""
-    local_snapshot = dict(locals())
-    global_snapshot = dict(globals())
+    """Fait un rapport des variables chargées en mémoire avec globals() et locals().
 
-    locals_count = len(
-        [k for k in local_snapshot if not k.startswith("__")]
-    )
-    globals_count = len(
-        [k for k in global_snapshot if not k.startswith("__")]
-    )
-
-    report: dict[str, Any] = {
-        "audited_at": datetime.now(timezone.utc).isoformat(),
-        "locals_count": locals_count,
-        "globals_count": globals_count,
-        "locals_variables": _summarize_scope(local_snapshot),
-        "globals_variables": _summarize_scope(global_snapshot),
+    L'appelant transmet ses propres locals() et globals(). On ajoute ceux
+    de cette fonction et du module, puis on exporte le tout en JSON.
+    """
+    audit = {
+        "date": datetime.now().isoformat(timespec="seconds"),
+        "audit_locals": describe_variables(locals()),
+        "rules_engine_globals": describe_variables(globals()),
+        "caller_locals": describe_variables(caller_locals),
+        "caller_globals": describe_variables(caller_globals),
     }
-    if extra_context is not None:
-        report["caller_locals_variables"] = _summarize_scope(extra_context)
 
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_path.open("w", encoding="utf-8") as handle:
-            json.dump(report, handle, indent=2, ensure_ascii=False)
-
-    return report
+        with open(output_path, "w", encoding="utf-8") as file:
+            json.dump(audit, file, indent=2, ensure_ascii=False)
+    return audit
