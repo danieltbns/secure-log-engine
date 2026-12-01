@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from collections.abc import Iterable
-from itertools import islice
+from itertools import chain, islice
 from typing import Any
 
 
@@ -51,7 +51,8 @@ def analyze_logs(
     stopped = False
     stream = iter(events)
 
-    while batch := list(islice(stream, batch_size)):
+    while (first := next(stream, None)) is not None:
+        batch = chain((first,), islice(stream, batch_size - 1))
         for event in batch:
             total += 1
             ip = event["ip"]
