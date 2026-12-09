@@ -143,6 +143,7 @@ def print_summary(
         print(f"  [{finding['severity']}] {finding['message']}")
     print(f"\nRapports enregistrés dans {output_dir}/")
 
+
 def run_interactive_menu(base_args: argparse.Namespace) -> int:
     """Affiche un menu interactif pour piloter le moteur depuis le terminal."""
     data_dir = Path(base_args.data_dir)
@@ -226,6 +227,7 @@ def run_interactive_menu(base_args: argparse.Namespace) -> int:
 
         else:
             print("Choix invalide, veuillez entrer un chiffre entre 0 et 5.")
+
 
 def main(argv: list[str] | None = None) -> int:
     """Point d'entrée CLI."""
