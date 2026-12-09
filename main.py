@@ -177,17 +177,24 @@ def run_interactive_menu(base_args: argparse.Namespace) -> int:
             run(args)
 
         elif choice == "2":
-            custom = input("Chemin du dossier de logs : ").strip()
+            custom = input("Chemin du dossier de logs : ").strip().strip('"')
             if not custom:
                 print("Chemin vide, retour au menu.")
                 continue
-            data_dir = Path(custom)
+            candidate = Path(custom)
+            if not candidate.is_dir():
+                print(f"Erreur : '{candidate}' n'est pas un dossier valide.")
+                continue
+            data_dir = candidate
             args = argparse.Namespace(**vars(base_args))
             args.data_dir = data_dir
             args.generate = 0
             args.threshold = threshold
             args.max_alerts = max_alerts
-            run(args)
+            try:
+                run(args)
+            except (FileNotFoundError, OSError) as exc:
+                print(f"Erreur lors de l'analyse : {exc}")
 
         elif choice == "3":
             raw_n = input("Nombre de lignes à générer (ex: 10000) : ").strip()
