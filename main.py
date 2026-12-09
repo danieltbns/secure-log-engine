@@ -65,6 +65,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=Path("output"),
         help="dossier où sont écrits les rapports JSON",
     )
+    parser.add_argument(
+        "--menu",
+        action="store_true",
+        help="Lance le menu interactif dans le terminal",
+    )
     return parser.parse_args(argv)
 
 
@@ -138,17 +143,99 @@ def print_summary(
         print(f"  [{finding['severity']}] {finding['message']}")
     print(f"\nRapports enregistrés dans {output_dir}/")
 
+def run_interactive_menu(base_args: argparse.Namespace) -> int:
+    """Affiche un menu interactif pour piloter le moteur depuis le terminal."""
+    data_dir = Path(base_args.data_dir)
+    threshold: int = base_args.threshold
+    max_alerts: int | None = getattr(base_args, "max_alerts", None)
+    output_dir = Path(getattr(base_args, "output_dir", "output"))
+
+    while True:
+        print("\n" + "=" * 47)
+        print("   SECURE LOG ENGINE - MENU INTERACTIF")
+        print("=" * 47)
+        print(f"  Dossier actif : {data_dir}")
+        print(f"  Seuil brute-force : {threshold} | Max alertes : {max_alerts}")
+        print("-" * 47)
+        print("  [1] Analyser le jeu de test par défaut (data/sample/)")
+        print("  [2] Analyser un dossier personnalisé")
+        print("  [3] Générer des logs synthétiques et les analyser")
+        print("  [4] Configurer les seuils (brute-force / max alertes)")
+        print("  [5] Afficher le dernier rapport d'audit (audit.json)")
+        print("  [0] Quitter")
+        print("=" * 47)
+
+        choice = input("Votre choix : ").strip()
+
+        if choice == "1":
+            args = argparse.Namespace(**vars(base_args))
+            args.data_dir = Path("data/sample")
+            args.generate = 0
+            args.threshold = threshold
+            args.max_alerts = max_alerts
+            run(args)
+
+        elif choice == "2":
+            custom = input("Chemin du dossier de logs : ").strip()
+            if not custom:
+                print("Chemin vide, retour au menu.")
+                continue
+            data_dir = Path(custom)
+            args = argparse.Namespace(**vars(base_args))
+            args.data_dir = data_dir
+            args.generate = 0
+            args.threshold = threshold
+            args.max_alerts = max_alerts
+            run(args)
+
+        elif choice == "3":
+            raw_n = input("Nombre de lignes à générer (ex: 10000) : ").strip()
+            if not raw_n.isdigit() or int(raw_n) <= 0:
+                print("Veuillez saisir un entier positif.")
+                continue
+            args = argparse.Namespace(**vars(base_args))
+            args.generate = int(raw_n)
+            args.threshold = threshold
+            args.max_alerts = max_alerts
+            run(args)
+
+        elif choice == "4":
+            raw_t = input(f"Nouveau seuil brute-force [{threshold}] : ").strip()
+            if raw_t.isdigit() and int(raw_t) > 0:
+                threshold = int(raw_t)
+            raw_m = input(
+                f"Max alertes avant arrêt (0 = illimité) [{max_alerts or 0}] : "
+            ).strip()
+            if raw_m.isdigit():
+                val = int(raw_m)
+                max_alerts = val if val > 0 else None
+            print("Configuration mise à jour.")
+
+        elif choice == "5":
+            audit_file = output_dir / "audit.json"
+            if not audit_file.is_file():
+                print("Aucun audit trouvé. Lancez d'abord une analyse.")
+                continue
+            data = json.loads(audit_file.read_text(encoding="utf-8"))
+            print(json.dumps(data, indent=2, ensure_ascii=False)[:1500])
+            print("... (voir output/audit.json pour le rapport complet)")
+
+        elif choice == "0":
+            print("Fermeture de Secure Log Engine.")
+            return 0
+
+        else:
+            print("Choix invalide, veuillez entrer un chiffre entre 0 et 5.")
 
 def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s : %(message)s")
+    """Point d'entrée CLI."""
     args = parse_args(argv)
+    if args.menu:
+        return run_interactive_menu(args)
     try:
         run(args)
-    except (FileNotFoundError, ValueError) as error:
-        logger.error("%s", error)
-        return 1
-    except OSError as error:
-        logger.error("Problème de lecture ou d'écriture : %s", error)
+    except FileNotFoundError as exc:
+        logging.getLogger(__name__).error("%s", exc)
         return 1
     return 0
 
